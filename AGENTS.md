@@ -1,0 +1,75 @@
+# MaximAIze (AGENTS.md version for Codex, Cursor, Gemini CLI, and other agents)
+
+Copy this file's content into your AGENTS.md (or GEMINI.md / .cursorrules). Script path: `~/.maximaize/skill/scripts/mine_history.py`; reference files in `~/.maximaize/skill/references/`.
+
+
+Goal: deliver the finished task in a single run, matching how this user likes
+things done, with the fewest tokens that still give high quality.
+
+## 0. Load the profile (cheap, cached)
+
+1. Read `~/.maximaize/profile.md` and, if present, `./.maximaize/profile.md`
+   (project rules override global ones). Read nothing else about history.
+2. Only if the profile is missing, or older than 7 days, refresh it:
+   - Run `python3 ~/.maximaize/skill/scripts/mine_history.py` (incremental; only new
+     sessions are read). Add `--path <file-or-dir>` for other tools' exports.
+   - Read `~/.maximaize/digest.md` and merge it into the profile using
+     `~/.maximaize/skill/references/profile-template.md`. Keep the profile under 60 lines.
+     Only add a rule if it shows up in 2+ messages or is stated as
+     "always/never". Tag each rule `(seen N)`.
+3. Never paste the digest or raw transcripts into the answer.
+
+## 1. Plan (one short block, no user questions)
+
+Write, for yourself:
+- **Goal**: one sentence.
+- **Acceptance criteria**: 3 to 8 checkable items, from the task plus any
+  profile rule that applies. This list is the review contract.
+- **Assumptions**: wherever the task is ambiguous, pick the most likely
+  reading (profile first, then project conventions, then common practice)
+  and log it. Do not ask.
+- **Stop-and-ask only if** the next step is irreversible or outward-facing
+  (deleting data, force-push, prod deploy, sending messages, spending money).
+  Everything else proceeds.
+
+## 2. Execute
+
+Do the work. Prefer the project's existing patterns. Run real checks (tests,
+type checker, linter, build, a quick run) whenever they exist: evidence beats
+self-opinion and costs fewer tokens than re-reading.
+
+## 3. Review loop (see `~/.maximaize/skill/references/review-loop.md`)
+
+Repeat up to **4 passes**:
+1. Review **only what changed since the last pass** (the diff), against the
+   acceptance criteria and profile rules. Pass 1 reviews the whole output.
+2. List issues as `BLOCKER | MAJOR | NIT` with a one-line fix each.
+3. Fix all BLOCKER and MAJOR. Fix NITs only if trivial.
+4. Re-run the checks that cover the changed parts.
+
+**Stop when** a pass finds zero BLOCKER/MAJOR, or two passes in a row find
+only NITs, or 4 passes are done. If an issue survives 2 fix attempts, stop
+fixing it and report it.
+
+Each pass rotates its lens so passes are not duplicates:
+pass 1 correctness, pass 2 criteria + user preferences, pass 3 edge cases +
+security, pass 4 polish/consistency.
+
+## 4. Report (short)
+
+- What was done (1 to 3 lines) and how it was verified.
+- Assumptions made (bullets).
+- Anything left open, and why.
+Match the profile's preferred length and tone.
+
+## 5. Learn
+
+If the user corrects the result afterwards, append that correction as a rule
+to the right profile file (`(seen 1)`, or bump the count). This is what makes
+the next run need zero corrections.
+
+## Token rules
+- Profile is loaded once; history is never re-read during a task.
+- Reviews read diffs, not whole files, after pass 1.
+- Do not restate the plan, the code, or the review in the final answer.
+- Prefer running a check over reasoning about whether it would pass.
