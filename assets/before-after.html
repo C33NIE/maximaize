@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 1600px; height: 900px; background: #0d1117;
+    font-family: "Segoe UI", system-ui, sans-serif; color: #e6edf3;
+    padding: 36px 40px 28px; display: flex; flex-direction: column;
+  }
+  header { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 22px; }
+  h1 { font-size: 34px; font-weight: 700; letter-spacing: -0.5px; }
+  h1 span { color: #7ee787; }
+  .task { font-size: 17px; color: #8b949e; }
+  .task code { color: #e6edf3; background: #161b22; padding: 3px 8px; border-radius: 6px; font-family: Consolas, monospace; }
+  .cols { display: flex; gap: 28px; flex: 1; min-height: 0; }
+  .panel { flex: 1; display: flex; flex-direction: column; border-radius: 12px; overflow: hidden; border: 1px solid #30363d; background: #010409; }
+  .bar { display: flex; align-items: center; gap: 8px; padding: 12px 16px; background: #161b22; border-bottom: 1px solid #30363d; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; }
+  .label { margin-left: 10px; font-weight: 700; font-size: 17px; }
+  .before .label { color: #ff7b72; }
+  .after .label { color: #7ee787; }
+  .term { flex: 1; padding: 18px 20px; font-family: Consolas, "Cascadia Mono", monospace; font-size: 18.5px; line-height: 1.5; overflow: hidden; }
+  .term p { margin-bottom: 10px; white-space: pre-wrap; }
+  .you { color: #79c0ff; }
+  .you::before { content: "you  › "; color: #58a6ff; font-weight: 700; }
+  .ai { color: #c9d1d9; }
+  .ai::before { content: "agent› "; color: #8b949e; font-weight: 700; }
+  .fix { color: #ffa198; }
+  .fix::before { content: "you  › "; color: #ff7b72; font-weight: 700; }
+  .dim { color: #6e7681; }
+  .ok { color: #7ee787; }
+  .warn { color: #e3b341; }
+  .h { color: #d2a8ff; font-weight: 700; }
+  .stats { display: flex; gap: 18px; padding: 14px 20px; border-top: 1px solid #30363d; background: #0d1117; font-size: 17px; }
+  .stat b { font-size: 22px; margin-right: 6px; }
+  .before .stat b { color: #ff7b72; }
+  .after .stat b { color: #7ee787; }
+  footer { margin-top: 14px; display: flex; justify-content: space-between; font-size: 14px; color: #6e7681; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Max<span>AI</span>ze: before vs after</h1>
+    <div class="task">same task: <code>add rate limiting to the /login endpoint</code></div>
+  </header>
+
+  <div class="cols">
+    <div class="panel before">
+      <div class="bar"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="label">BEFORE: plain agent</span></div>
+      <div class="term">
+        <p class="you">add rate limiting to the /login endpoint</p>
+        <p class="ai">A few questions first: which library? Per IP or per user? What limit and window? Should I add tests?</p>
+        <p class="you">whatever's standard. 5/min per IP</p>
+        <p class="ai">Installed express-rate-limit, added a new rateLimit.ts helper, updated login.ts, committed "add rate limiting". Here's a detailed explanation of how rate limiting works...</p>
+        <p class="fix">we already have middleware/ for this, use that pattern</p>
+        <p class="ai">Moved it to middleware/rateLimit.ts. Committed again.</p>
+        <p class="fix">don't commit without asking. and too verbose</p>
+        <p class="ai">Sorry! Reverted the commits. Tests? (none were run)</p>
+        <p class="fix">yes, obviously, run the tests</p>
+        <p class="ai">2 tests failing: the limiter isn't reset between tests...</p>
+        <p class="dim">  ... 3 more messages ...</p>
+      </div>
+      <div class="stats">
+        <span class="stat"><b>8</b>messages from you</span>
+        <span class="stat"><b>3</b>corrections</span>
+        <span class="stat"><b>2</b>unwanted commits</span>
+      </div>
+    </div>
+
+    <div class="panel after">
+      <div class="bar"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="label">AFTER: with MaximAIze</span></div>
+      <div class="term">
+        <p class="you">maximaize: add rate limiting to the /login endpoint</p>
+        <p><span class="h">profile</span> never commit unasked <span class="dim">(seen 5)</span> · run tests <span class="dim">(seen 6)</span>
+        reuse patterns <span class="dim">(seen 4)</span> · terse reports <span class="dim">(seen 3)</span></p>
+        <p><span class="h">plan</span>  limiter in middleware/ · 5/min/IP · tests pass · no commit</p>
+        <p><span class="h">assume</span> per-IP, express-rate-limit (already a dep)</p>
+        <p><span class="h">build</span> middleware/rateLimit.ts, wired into routes/login.ts, 3 tests</p>
+        <p><span class="h">check</span> npm test <span class="warn">→ 2 failing</span></p>
+        <p><span class="h">review 1</span> <span class="dim">correctness</span>  <span class="warn">MAJOR</span> limiter state leaks between tests → reset in beforeEach <span class="ok">fixed</span></p>
+        <p><span class="h">check</span> npm test <span class="ok">→ 41 passed</span></p>
+        <p><span class="h">review 2</span> <span class="dim">your preferences</span>  <span class="ok">0 issues</span>  → stop</p>
+        <p class="ai">Added 5/min per-IP limit to /login in middleware/rateLimit.ts; tests pass. Not committed. Assumed per-IP.</p>
+      </div>
+      <div class="stats">
+        <span class="stat"><b>1</b>message from you</span>
+        <span class="stat"><b>0</b>corrections</span>
+        <span class="stat"><b>0</b>unwanted commits</span>
+      </div>
+    </div>
+  </div>
+
+  <footer>
+    <span>Illustrative example of the workflow. Your rules come from your own past sessions.</span>
+    <span>github.com/C33NIE/maximaize · MIT</span>
+  </footer>
+</body>
+</html>

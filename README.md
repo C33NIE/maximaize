@@ -6,6 +6,8 @@ like things done from your past AI sessions, plans without asking you
 questions, does the work, then reviews itself in cheap passes until nothing
 serious is left.
 
+![Before vs after MaximAIze (illustrative example)](assets/before-after.png)
+
 ## How it works
 1. **Learns your preferences.** `scripts/mine_history.py` reads your past
    sessions and keeps only the high-signal things you typed: corrections
@@ -25,13 +27,13 @@ serious is left.
 
 **Claude Code**
 ```bash
-git clone https://github.com/<you>/maximaize ~/.claude/skills/maximaize
+git clone https://github.com/C33NIE/maximaize ~/.claude/skills/maximaize
 ```
 Then say: `maximaize: <your task>` or "do this in one go".
 
 **Codex, Cursor, Gemini CLI, others**
 ```bash
-git clone https://github.com/<you>/maximaize ~/.maximaize/skill
+git clone https://github.com/C33NIE/maximaize ~/.maximaize/skill
 ```
 Paste the contents of `AGENTS.md` into your agent's instruction file
 (`~/.codex/AGENTS.md`, a project `AGENTS.md`, `GEMINI.md`, or `.cursorrules`).
