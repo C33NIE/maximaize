@@ -15,8 +15,17 @@ things done, with the fewest tokens that still give high quality.
      sessions are read). Add `--path <file-or-dir>` for other tools' exports.
    - Read `~/.maximaize/digest.md` and merge it into the profile using
      `~/.maximaize/skill/references/profile-template.md`. Keep the profile under 60 lines.
-     Only add a rule if it shows up in 2+ messages or is stated as
-     "always/never". Tag each rule `(seen N)`.
+     Promotion rules (digest counts are separate sessions, across all runs):
+     - "Recurring": add or update the rule, tagged `(sessions N, last YYYY-MM)`.
+       Copy the digest's numbers; don't add them to the old ones.
+     - "Stated as a standing rule": add it tagged `(provisional)`. Drop it if
+       no other session ever repeats it.
+     - "One-offs": never add. If one matches an existing rule, only update its
+       `last` date.
+     - Keep only what carries over to future tasks (how to talk, work, style).
+       A repeated request about one task ("push this branch") is not a rule,
+       but the habit behind it can be ("PRs target dev, not main").
+     - `STALE`: demote to `(provisional)` or drop.
 3. Never paste the digest or raw transcripts into the answer.
 
 ## 1. Plan (one short block, no user questions)
@@ -65,8 +74,9 @@ Match the profile's preferred length and tone.
 ## 5. Learn
 
 If the user corrects the result afterwards, append that correction as a rule
-to the right profile file (`(seen 1)`, or bump the count). This is what makes
-the next run need zero corrections.
+to the right profile file tagged `(provisional)`, or update `last` on the
+matching rule. It becomes a full rule once the digest shows it in a second
+session. This is what makes the next run need zero corrections.
 
 ## Token rules
 - Profile is loaded once; history is never re-read during a task.

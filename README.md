@@ -12,7 +12,11 @@ serious is left.
 1. **Learns your preferences.** `scripts/mine_history.py` reads your past
    sessions and keeps only the high-signal things you typed: corrections
    ("no, too verbose"), rules ("never commit without asking"), and style asks.
-   The agent condenses them into `~/.maximaize/profile.md`, which you can edit.
+   It groups differently-worded versions of the same ask and counts how many
+   *separate sessions* each came up in, so one frustrated session can't pass
+   as a habit. Only things repeated across 2+ sessions (or stated as a
+   standing rule, "from now on...") reach `~/.maximaize/profile.md`, which
+   you can edit. Rules you stop repeating get flagged as stale.
 2. **Plans without asking.** Turns your request into a "definition of done"
    checklist. When something is unclear it picks the most likely meaning
    and notes the assumption. It only stops before irreversible actions

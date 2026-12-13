@@ -4,3 +4,5 @@ __pycache__/
 digest.md
 profile.md
 state.json
+*.clusters.json
+*.state.json
