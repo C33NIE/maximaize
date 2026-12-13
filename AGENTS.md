@@ -15,16 +15,21 @@ things done, with the fewest tokens that still give high quality.
      sessions are read). Add `--path <file-or-dir>` for other tools' exports.
    - Read `~/.maximaize/digest.md` and merge it into the profile using
      `~/.maximaize/skill/references/profile-template.md`. Keep the profile under 60 lines.
-     Promotion rules (digest counts are separate sessions, across all runs):
-     - "Recurring": add or update the rule, tagged `(sessions N, last YYYY-MM)`.
-       Copy the digest's numbers; don't add them to the old ones.
+     Promotion rules (digest counts are separate sessions, across all runs;
+     copy the numbers, don't add them to the old ones):
+     - "Habits": the same constraint across different requests. Write it as a
+       rule in plain words ("PRs target dev", "don't commit without asking"),
+       tagged `(sessions N, last YYYY-MM)`. If two targets both show up (dev
+       and main), keep the stronger one and say when the other applies, only if
+       the examples show it.
+     - "Repeated follow-ups": you had to ask for it after "done". Add it as
+       "<do it> before reporting done" in Workflow.
+     - "Other repeats": add only if it says HOW you want things done; skip
+       task-specific requests.
      - "Stated as a standing rule": add it tagged `(provisional)`. Drop it if
        no other session ever repeats it.
-     - "One-offs": never add. If one matches an existing rule, only update its
-       `last` date.
-     - Keep only what carries over to future tasks (how to talk, work, style).
-       A repeated request about one task ("push this branch") is not a rule,
-       but the habit behind it can be ("PRs target dev, not main").
+     - "One-offs" and skipped chores: never add. If a one-off matches an
+       existing rule, only update its `last` date.
      - `STALE`: demote to `(provisional)` or drop.
 3. Never paste the digest or raw transcripts into the answer.
 
