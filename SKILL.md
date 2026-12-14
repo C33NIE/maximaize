@@ -18,21 +18,41 @@ things done, with the fewest tokens that still give high quality.
    - Read `~/.maximaize/digest.md` and merge it into the profile using
      `references/profile-template.md`. Keep the profile under 60 lines.
      Promotion rules (digest counts are separate sessions, across all runs;
-     copy the numbers, don't add them to the old ones):
+     copy the numbers, don't add them to the old ones). Every new rule also
+     gets `since YYYY-MM-DD` (today) in its tag. Only the rule check below
+     changes an existing `since`; it uses it to see whether the rule stopped
+     the corrections:
      - "Habits": the same constraint across different requests. Write it as a
        rule in plain words ("PRs target dev", "don't commit without asking"),
-       tagged `(sessions N, last YYYY-MM)`. If two targets both show up (dev
-       and main), keep the stronger one and say when the other applies, only if
-       the examples show it.
+       tagged `(sessions N, last YYYY-MM, since YYYY-MM-DD)`. If two targets
+       both show up (dev and main), keep the stronger one and say when the
+       other applies, only if the examples show it.
      - "Repeated follow-ups": you had to ask for it after "done". Add it as
        "<do it> before reporting done" in Workflow.
      - "Other repeats": add only if it says HOW you want things done; skip
        task-specific requests.
-     - "Stated as a standing rule": add it tagged `(provisional)`. Drop it if
-       no other session ever repeats it.
+     - "Stated as a standing rule": add it tagged
+       `(provisional, since YYYY-MM-DD)`. Drop it if no other session ever
+       repeats it.
      - "One-offs" and skipped chores: never add. If a one-off matches an
        existing rule, only update its `last` date.
      - `STALE`: demote to `(provisional)` or drop.
+   - Check that the rules work: run `python3 <skill_dir>/scripts/mine_history.py --rules`
+     (read-only, one line per rule that has enough data). Act on each line:
+     - `STILL CORRECTED`: the rule isn't changing what the agent does. Rewrite
+       it to be more specific, using the quoted latest message (say exactly
+       what to do and when), set `since` to today and add `reworded` to its
+       tag, so the next check measures the new wording. If it already says
+       `reworded`, leave it and flag it in the report: it needs the user's
+       own wording.
+     - `IMPROVING` / `WORKING`: keep the rule as it is.
+     - "not enough data": change nothing. Never delete a rule because of
+       this check.
+   - Put the rules where every session sees them, even without this skill:
+     run `python3 <skill_dir>/scripts/mine_history.py --sync --here --write`. It updates a
+     marked MaximAIze block in the global instruction files and in this
+     project's AGENTS.md / CLAUDE.md, keeps lines the user added there and never
+     re-adds a line the user deleted.
 3. Never paste the digest or raw transcripts into the answer.
 
 ## 1. Plan (one short block, no user questions)
@@ -76,14 +96,18 @@ security, pass 4 polish/consistency.
 - What was done (1 to 3 lines) and how it was verified.
 - Assumptions made (bullets).
 - Anything left open, and why.
+- Only if the profile was refreshed this run: one line from the rule check,
+  the strongest `WORKING`/`IMPROVING` rule with its numbers ("'PRs target
+  dev': said 29 -> 9 times per 100 sessions"), plus any rule flagged for the
+  user's wording, and the files the sync changed. Nothing else from the check.
 Match the profile's preferred length and tone.
 
 ## 5. Learn
 
 If the user corrects the result afterwards, append that correction as a rule
-to the right profile file tagged `(provisional)`, or update `last` on the
-matching rule. It becomes a full rule once the digest shows it in a second
-session. This is what makes the next run need zero corrections.
+to the right profile file tagged `(provisional, since <today>)`, or update
+`last` on the matching rule. It becomes a full rule once the digest shows it
+in a second session. This is what makes the next run need zero corrections.
 
 ## Token rules
 - Profile is loaded once; history is never re-read during a task.
