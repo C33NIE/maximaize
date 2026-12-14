@@ -22,7 +22,11 @@ Usage:
   python3 mine_history.py                 # scan default locations
   python3 mine_history.py --path ~/exports/chatgpt.json --budget 8000
   python3 mine_history.py --full          # ignore state, rescan everything
-Output: ~/.maximaize/digest.md (override with --out)
+  python3 mine_history.py --stats         # are your rules working? with vs without, before vs after
+  python3 mine_history.py --rules         # short rule check, for the skill's weekly refresh
+  python3 mine_history.py --sync [--write] [--here]  # rules you repeat -> CLAUDE.md / AGENTS.md / GEMINI.md
+Output: ~/.maximaize/digest.md (override with --out). --stats/--rules/--sync print only;
+--sync --write edits just the marked MaximAIze block in each instruction file.
 """
 import argparse, glob, hashlib, json, os, re, sys, time
 from collections import Counter, defaultdict
@@ -260,7 +264,9 @@ APPROVAL = re.compile(r"^\s*(yes|yeah|yep|yup|sure|ok|okay|go ahead|do it|alrigh
 PREFER = re.compile(r"\b(?:use|with|prefer)\s+([\w.+#-]+)\s+(?:instead of|over|rather than|not)\s+([\w.+#-]+)", re.I)
 VERIFY = re.compile(r"\b(test(?:s|ing|ed)?|check(?! out)|verify|review|lint|does it work)\b", re.I)
 _VERIFY = {"tests": "test", "testing": "test", "tested": "test", "does it work": "test", "check": "verify"}
-SELF = re.compile(r"\b(i'?ll|i will|myself|i have|i've|already|i did|i ran)\b", re.I)
+# You (or someone else) doing the check yourself is not asking the agent to do it.
+SELF = re.compile(r"\b(i'?ll|i will|myself|i have|i've|already|i did|i ran|he|she|they|"
+                  r"(?:testing|checking|trying|reviewing|verifying)(?: it)? now)\b", re.I)
 ACTION = re.compile(
     r"^(?:(?:yes|yeah|yep|sure|ok|okay|alright|great|cool|nice|now|then|and|so|please|pls|just|lets|let's"
     r"|go ahead and|can you|could you)[,!.]?\s+)*(?:commit|push|pull|merge|open|create|make|add|remove|delete"
@@ -360,6 +366,658 @@ def score(t):
     return s
 
 
+# --- stats: did MaximAIze reduce corrections? -----------------------------------
+# Pushback is narrower than CORRECTION on purpose: only a reaction to the agent's
+# last reply that says it got something wrong. The same rule is used on both sides
+# of every comparison, so any noise left in it mostly cancels out.
+PUSHBACK = re.compile(
+    # A bare "no X" is often a spec ("no emails on the site"): count "no" only as a reply.
+    r"^\s*(?:nope|nah)\b(?!\W*thanks)|^\s*no\s*[,.!:;-]+(?!\s*thanks)"
+    r"|^\s*no\s+(?:i|it|its|it'?s|that|that'?s|this|we|you|not|wait|stop|lets|let'?s|don'?t|dont|remove|revert|undo)\b"
+    r"|\b(?:wrong|not what i|i said|i meant|i asked (?:for|you)|that'?s not|didn'?t ask|why did you"
+    r"|you (?:forgot|missed|broke|ignored|didn'?t)|undo|revert|still (?:not|broken|fail\w*|doesn'?t|isn'?t|wrong)"
+    r"|(?:doesn'?t|does not|didn'?t|isn'?t) work\w*|not working|too (?:verbose|wordy|long|complex))\b", re.I)
+INSTALLED = os.path.join(DATA, "installed")
+# A session used MaximAIze if the agent read the profile (step 0 of the skill, in
+# any tool) or the skill was invoked. Writing or editing the file doesn't count.
+USED_TEXT = re.compile(r"(?:^|\s)/maximai?ze\b|^\s*maximai?ze\s*[:,-]", re.I)
+PROFILE_PATH = re.compile(r"\.maximaize[\\/]+profile\.md", re.I)
+FILE_READERS = {"read", "view", "read_file", "readfile"}
+SHELLS = {"bash", "powershell", "shell", "exec_command", "local_shell", "local_shell_call", "run_command"}
+# A shell command that prints the profile, not one that merely mentions its path.
+SHELL_READ = re.compile(r"(?:^|[\s;&|(\"'\[,])(?:cat|type|get-content|gc|head|tail|less|more|bat|sed\s+-n\s+\S+)\s+"
+                        r"[^|;&\n<>]{0,120}\.maximaize[\\/]+profile\.md", re.I)
+# Words that mean the same thing when matching a correction to a profile rule.
+_CANON = {"verbose": "brief", "wordy": "brief", "concise": "brief", "short": "brief", "long": "brief",
+          "explanation": "explain", "explaining": "explain", "committing": "commit", "committed": "commit",
+          "pushing": "push", "pushed": "push", "testing": "test", "tested": "test", "asking": "ask",
+          "asked": "ask", "develop": "dev", "development": "dev", "master": "main", "pr": "pr", "prs": "pr"}
+_RULE_FILLER = {"never", "always", "without", "before", "reporting", "saying", "done", "don", "dont",
+                "avoid", "complaint", "kept", "be", "e.g"}
+REPORT = re.compile(r"\b(?:i|we)(?:\s+have|'ve)?\s+(?:just\s+|already\s+)?[a-z]+ed\b|^\W*\w+,?\s+testing\b", re.I)
+SKIP_SECTIONS = re.compile(r"stack|tools|assumption", re.I)
+
+
+def used_maximaize(o):
+    """True if this record is the agent reading the profile or running the skill."""
+    if not isinstance(o, dict):
+        return False
+    calls = []
+    m = o.get("message")
+    if o.get("type") == "assistant" and isinstance(m, dict) and isinstance(m.get("content"), list):
+        calls = [(b.get("name"), b.get("input")) for b in m["content"]
+                 if isinstance(b, dict) and b.get("type") == "tool_use"]
+    p = o.get("payload")
+    if isinstance(p, dict) and p.get("type") in ("function_call", "local_shell_call", "custom_tool_call"):
+        calls.append((p.get("name") or p.get("type"), p.get("arguments") or p.get("action") or p.get("input")))
+    for name, inp in calls:
+        name = str(name or "").lower()
+        blob = inp if isinstance(inp, str) else json.dumps(inp or {})
+        if name == "skill" and "maximaize" in blob.lower():
+            return True
+        name = name.split("__")[-1]
+        if name in FILE_READERS and PROFILE_PATH.search(blob):
+            return True
+        if name in SHELLS and len(blob) < 400 and "<<" not in blob and SHELL_READ.search(blob):
+            return True
+    return False
+
+
+def canon_tokens(t):
+    return {_CANON.get(w, w) for w in tokens(t)} - _RULE_FILLER
+
+
+def session_stats(sources, project):
+    """Per-session rows, every message that states a constraint, and project key -> display path."""
+    rows, seen, said, cwds, paths = {}, set(), [], {}, {}
+    for src, globs in sources.items():
+        for g in globs:
+            for path in glob.glob(g, recursive=True):
+                if project and project not in path:
+                    continue
+                try:
+                    fallback_day = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
+                except OSError:
+                    continue
+                last_reply = {}
+                for o in read_records(path):
+                    sk = src + "|" + session_key(o, path)
+                    if sk not in cwds and isinstance(o, dict):
+                        pl = o.get("payload")
+                        cwd = o.get("cwd") or (pl.get("cwd") if isinstance(pl, dict) else None)
+                        if cwd:
+                            cwds[sk] = project_of(cwd)
+                    if used_maximaize(o):
+                        rows.setdefault(sk, new_row(date_of(o, fallback_day)))["used"] = True
+                    reply = assistant_text(o)
+                    if reply:
+                        last_reply[sk] = reply
+                        if sk in rows:
+                            rows[sk]["replies"] += 1
+                        continue
+                    day, stamp = date_of(o, fallback_day), msg_time(o)
+                    for t, _ in user_msgs_from_obj(o):
+                        if not t or not t.strip():
+                            continue
+                        r = rows.setdefault(sk, new_row(day))
+                        r["day"] = min(r["day"], day)
+                        if INTERRUPT.search(t):
+                            r["interrupts"] += 1
+                            continue
+                        if NOISE.search(t):
+                            continue
+                        if USED_TEXT.search(t):
+                            r["used"] = True
+                        t = clean(t, 2000)
+                        if not t:
+                            continue
+                        # A resumed session copies earlier messages, timestamps and all.
+                        mid = hashlib.md5((stamp + "|" + t.lower()).encode()).hexdigest() if stamp else None
+                        if mid and mid in seen:
+                            continue
+                        if mid:
+                            seen.add(mid)
+                        r["msgs"] += 1
+                        prev = last_reply.get(sk)
+                        # "Yes, revert it" accepts the agent's offer; it doesn't correct it.
+                        pushed = (prev is not None and len(t) <= 400 and PUSHBACK.search(t)
+                                  and not APPROVAL.match(t))
+                        if pushed:
+                            r["pushback"] += 1
+                        fu = followup(t, prev)
+                        if fu:
+                            r["followups"] += 1
+                        if len(t) <= 400:
+                            keys = [k for k, _ in signatures(t)] + ([fu[0]] if fu else [])
+                            # "I merged it into dev" / "how's the test going?" report or ask;
+                            # they don't tell the agent where to work or what to check.
+                            if REPORT.search(t) or "?" in t:
+                                keys = [k for k in keys if not k.startswith(("target:", "followup:"))]
+                            if keys or pushed:
+                                said.append({"sk": sk, "day": day, "t": t, "keys": keys, "pushed": bool(pushed),
+                                             "tok": canon_tokens(t)})
+    # Only sessions where the agent answered at least once can show a correction.
+    keep = {k for k, r in rows.items() if r["msgs"] and r["replies"]}
+    for k in keep:
+        pr = cwds.get(k)
+        rows[k]["proj"] = pr[0] if pr else None
+        rows[k]["src"] = k.split("|", 1)[0]
+        if pr:
+            paths.setdefault(pr[0], pr[1])
+    said = [m for m in said if m["sk"] in keep]
+    for m in said:
+        m["proj"] = rows[m["sk"]]["proj"]
+    return [rows[k] for k in keep], said, paths
+
+
+def new_row(day):
+    return {"day": day, "msgs": 0, "pushback": 0, "followups": 0, "interrupts": 0, "replies": 0, "used": False}
+
+
+def summarize(rows):
+    n = len(rows)
+    if not n:
+        return {"sessions": 0}
+    avg = lambda k: sum(r[k] for r in rows) / n
+    clean_runs = sum(1 for r in rows if not (r["pushback"] or r["followups"] or r["interrupts"]))
+    return {"sessions": n, "pushback": avg("pushback"), "followups": avg("followups"),
+            "interrupts": avg("interrupts"), "msgs": avg("msgs"), "one_shot": 100 * clean_runs / n}
+
+
+def install_date():
+    try:
+        d = open(INSTALLED, encoding="utf-8").read().strip()
+        return d if DATE.match(d) else None
+    except OSError:
+        return None
+
+
+def profile_rules(paths):
+    """(rule text, since date or None, file, reworded?) for each correctable rule in the profile files."""
+    out = []
+    for path in paths:
+        try:
+            lines = open(os.path.expanduser(path), encoding="utf-8").read().splitlines()
+        except OSError:
+            continue
+        section = ""
+        for ln in lines:
+            if ln.startswith("#"):
+                section = ln
+                continue
+            m = re.match(r"^\s*[-*]\s+(.*)$", ln)
+            if not m or SKIP_SECTIONS.search(section) or m.group(1).lower().startswith("e.g."):
+                continue
+            text, since, reworded = m.group(1).strip(), None, False
+            while True:  # peel "(sessions 3, last 2026-11, since 2026-11-02)" style tags off the end
+                tag = re.search(r"\s*\(([^()]*)\)\s*$", text)
+                if not tag:
+                    break
+                s = re.search(r"\bsince (\d{4}-\d{2}-\d{2})", tag.group(1))
+                since = since or (s.group(1) if s else None)
+                reworded = reworded or bool(re.search(r"\breworded\b", tag.group(1)))
+                text = text[:tag.start()].rstrip()
+            if text:
+                out.append((text, since, path, reworded))
+    return out
+
+
+def restates(msg, rt):
+    """Does this message ask for the same thing as the rule (rule tokens rt)?"""
+    if not rt:
+        return False
+    for k in msg["keys"]:
+        kw = canon_tokens(k.split(":", 1)[-1].replace(">", " "))
+        if kw and kw <= rt:
+            return True
+    # Without a stated constraint, only a short complaint about the agent's work counts.
+    if not msg["pushed"] or len(msg["t"]) > 200:
+        return False
+    inter = len(msg["tok"] & rt)
+    return inter >= 2 and inter >= 0.6 * len(rt) or (len(rt) == 1 and inter == 1)
+
+
+def rule_report(rules, rows, said, fallback):
+    days = sorted(r["day"] for r in rows)
+    out = []
+    for text, since, path, reworded in rules:
+        since = since or fallback
+        rt = canon_tokens(text)
+        hits = [m for m in said if restates(m, rt)]
+        item = {"rule": text, "since": since, "file": path, "reworded": reworded}
+        if since:
+            nb = sum(1 for d in days if d < since)
+            na = len(days) - nb
+            hb = [m for m in hits if m["day"] < since]
+            ha = [m for m in hits if m["day"] >= since]
+            rb, ra = (100 * len(hb) / nb if nb else 0), (100 * len(ha) / na if na else 0)
+            if na < 10:
+                verdict = "too early"
+            elif not ha:
+                verdict = "working" if hb else "never needed"
+            elif rb and ra <= rb / 2:
+                verdict = "improving"
+            elif len(ha) <= 2:
+                verdict = "rarely said"
+            else:
+                verdict = "still corrected"
+            item.update(before=len(hb), after=len(ha), before_rate=rb, after_rate=ra, verdict=verdict,
+                        example=(max(ha, key=lambda m: m["day"])["t"][:80] if ha else None))
+        else:
+            item.update(total=len(hits), verdict="no start date")
+        out.append(item)
+    return out
+
+
+def compare(out, title, left, right, lname, rname, note=""):
+    metrics = (("pushback", "Corrections per session", "{:.2f}", True),
+               ("followups", "Checks you asked for after 'done'", "{:.2f}", True),
+               ("interrupts", "Interrupts per session", "{:.2f}", True),
+               ("msgs", "Your messages per session", "{:.1f}", True),
+               ("one_shot", "Sessions with no correction or re-ask", "{:.0f}%", False))
+    out += ["", f"## {title}", ""] + ([note, ""] if note else []) + [
+        f"| | {lname} | {rname} | Change |", "|---|---|---|---|",
+        f"| Sessions | {left['sessions']} | {right['sessions']} | |"]
+    for k, label, fmt, lower_better in metrics:
+        b, x = left[k], right[k]
+        ch = f"{x - b:+.0f} pts" if k == "one_shot" else (f"{100 * (x - b) / b:+.0f}%" if b else "n/a")
+        good = (x < b) == lower_better and x != b
+        out.append(f"| {label} | {fmt.format(b)} | {fmt.format(x)} | {ch}{' (better)' if good else ''} |")
+    if min(left["sessions"], right["sessions"]) < 10:
+        out += ["", "Fewer than 10 sessions on one side: treat the change as noise for now."]
+
+
+def print_rule_check(rules, profiles):
+    """Short, agent-facing rule check: one line per rule worth acting on."""
+    if not rules:
+        print("rule-check: no rules in " + ", ".join(profiles))
+        return
+    act = ("still corrected", "improving", "working")
+    print("rule-check: times you said each rule again, per 100 sessions, before -> after its `since` date")
+    for r in sorted(rules, key=lambda r: act.index(r["verdict"]) if r["verdict"] in act else 9):
+        if r["verdict"] not in act:
+            continue
+        ln = (f"- {r['verdict'].upper()}{' (already reworded)' if r['reworded'] else ''} | {r['rule']} | {r['before_rate']:.0f} -> {r['after_rate']:.0f}"
+              f" ({r['after']} times since {r['since']})")
+        if r["verdict"] == "still corrected" and r.get("example"):
+            ln += f' | latest: "{r["example"]}"'
+        print(ln)
+    rest = Counter(r["verdict"] for r in rules if r["verdict"] not in act)
+    if rest:
+        print("- not enough data: " + ", ".join(f"{n} {v}" for v, n in sorted(rest.items()))
+              + " (leave these rules as they are)")
+
+
+def run_stats(a, sources):
+    since = a.since or install_date()
+    try:
+        if since:
+            time.strptime(since, "%Y-%m-%d")
+    except ValueError:
+        sys.exit(f"--since must be a real date as YYYY-MM-DD, got {since!r}")
+    rows, said, _ = session_stats(sources, a.project)
+    profiles = a.profile or [os.path.join(DATA, "profile.md"), os.path.join(".maximaize", "profile.md")]
+    rules = rule_report(profile_rules(profiles), rows, said, since)
+    if a.rules:
+        return print_rule_check(rules, profiles)
+
+    used_days = sorted(r["day"] for r in rows if r["used"])
+    window = (used_days[0], used_days[-1]) if used_days else None
+    used = summarize([r for r in rows if r["used"]])
+    unused = summarize([r for r in rows if not r["used"] and window and window[0] <= r["day"] <= window[1]])
+    months = defaultdict(list)
+    for r in rows:
+        months[r["day"][:7]].append(r)
+    by_month = {m: summarize(rs) for m, rs in sorted(months.items())}
+    before = summarize([r for r in rows if since and r["day"] < since])
+    after = summarize([r for r in rows if since and r["day"] >= since])
+    if a.json:
+        print(json.dumps({"since": since, "rules": rules, "window": window, "used": used, "not_used": unused,
+                          "before": before, "after": after, "by_month": by_month}, indent=1))
+        return
+    if not rows:
+        print("No sessions with an agent reply found" + (f" for project '{a.project}'" if a.project else "")
+              + ". Add other tools' history with --path.")
+        return
+
+    out = ["# MaximAIze stats", "",
+           f"{len(rows)} sessions with at least one agent reply"
+           + (f", project filter '{a.project}'" if a.project else "") + "."]
+
+    out += ["", "## Your rules: do you still have to say them?", ""]
+    if not rules:
+        out.append("No profile rules found (" + ", ".join(profiles) + "). Build a profile first.")
+    else:
+        out += ["Times you said the rule again, per 100 sessions, before and after it went into your profile.",
+                "", "| Rule | Since | Before | After | Verdict |", "|---|---|---|---|---|"]
+        order = {"still corrected": 0, "improving": 1, "working": 2, "rarely said": 3, "too early": 4,
+                 "never needed": 5, "no start date": 6}
+        for r in sorted(rules, key=lambda r: order[r["verdict"]]):
+            name = r["rule"] if len(r["rule"]) <= 60 else r["rule"][:57] + "..."
+            if "before" in r:
+                out.append(f"| {name} | {r['since']} | {r['before_rate']:.0f} ({r['before']}) | "
+                           f"{r['after_rate']:.0f} ({r['after']}) | {r['verdict']} |")
+            else:
+                out.append(f"| {name} | - | {r['total']} total | - | {r['verdict']} |")
+        stuck = [r for r in rules if r["verdict"] == "still corrected" and r.get("example")]
+        if stuck:
+            out += ["", "Still corrected, latest example:"]
+            out += [f"- {r['rule'][:60]}: \"{r['example']}\"" for r in stuck[:5]]
+            out += ["Reword these rules so they are more specific, or check the agent actually loads the profile."]
+        if any(r["verdict"] == "no start date" for r in rules):
+            out += ["", "Rules with no `since YYYY-MM-DD` tag use --since or your first miner run; "
+                    "neither is set, so only totals are shown."]
+
+    if window and unused["sessions"]:
+        compare(out, "With vs without MaximAIze, same period", unused, used, "Without", "With",
+                f"Sessions between {window[0]} and {window[1]}, so the work you were doing is similar on both sides.")
+    elif window:
+        out += ["", "## With vs without MaximAIze", "",
+                f"Every session from {window[0]} on used MaximAIze (it may be always on through AGENTS.md), "
+                "so there is nothing to compare it with. Use the before/after table."]
+    else:
+        out += ["", "## With vs without MaximAIze", "",
+                "No session read ~/.maximaize/profile.md or invoked the skill yet."]
+
+    if since and before["sessions"] and after["sessions"]:
+        compare(out, f"Before vs after {since}", before, after, "Before", "After",
+                "Your task mix changes over time too: the comparison above is fairer when it exists.")
+    elif since:
+        out += ["", f"No sessions on one side of {since} yet: nothing to compare before and after."]
+    else:
+        out += ["", "No install date: pass --since YYYY-MM-DD for a before/after comparison."]
+
+    out += ["", "## By month", "",
+            "| Month | Sessions | Used MaximAIze | Corrections | Checks after done | Interrupts | Clean sessions |",
+            "|---|---|---|---|---|---|---|"]
+    for m, s in by_month.items():
+        mark = " (start)" if since and m == since[:7] else ""
+        n_used = sum(1 for r in months[m] if r["used"])
+        out.append(f"| {m}{mark} | {s['sessions']} | {n_used} | {s['pushback']:.2f} | {s['followups']:.2f} | "
+                   f"{s['interrupts']:.2f} | {s['one_shot']:.0f}% |")
+    out += ["", "Corrections = replies to the agent that say it got something wrong (\"no\", \"that's not",
+            "what I asked\", \"still broken\"). Matching a message to a rule is by shared words, so expect",
+            "some misses. Everything is read from your own history, on this machine only."]
+    print("\n".join(out))
+
+
+# --- sync: put the rules you keep repeating where your agent reads them -------
+_TOO_RULE = {"verbose": "Keep answers short; skip long explanations.",
+             "complex": "Prefer the simplest solution that works.",
+             "fancy": "Keep it plain; no fancy extras.",
+             "over-engineered": "Don't over-engineer: make the smallest change that does the job."}
+_MANNER_RULE = {"brief": "Be brief.", "thorough": "Be thorough: check edge cases before saying it's done.",
+                "detailed": "Explain in detail.", "polished": "Polish the result before handing it over.",
+                "minimal": "Keep changes minimal.", "step by step": "Work step by step."}
+_CHECK_RULE = {"test": "Run the tests (or try it yourself) before saying you're done.",
+               "verify": "Check your own work before saying you're done.",
+               "review": "Review your own changes before saying you're done.",
+               "lint": "Run the linter before saying you're done."}
+
+
+def rule_sentence(key, examples):
+    """A plain-English instruction for one habit, or None if it can't be worded well."""
+    kind, _, val = key.partition(":")
+    if kind == "target":
+        return f"Open PRs and push work against `{val}` unless I say otherwise."
+    if kind == "newbranch":
+        return "Make changes on a new branch, not the current one."
+    if kind == "too":
+        return _TOO_RULE.get(val)
+    if kind == "manner":
+        return _MANNER_RULE.get(val, f"Be {val}.")
+    if kind == "prefer":
+        x, _, y = val.partition(">")
+        return f"Use {x}, not {y}."
+    if kind == "followup":
+        return _CHECK_RULE.get(val)
+    if kind in ("avoid", "always"):
+        # Use your own words: the shortest example that states it.
+        rx = AVOID if kind == "avoid" else ALWAYS
+        for ex in sorted(examples, key=len):
+            for m in rx.finditer(ex):
+                if " ".join(words(m.group(1))[:3]) == val:
+                    phrase = re.sub(r"\s+", " ", m.group(0)).strip(" ,.-")
+                    return phrase[0].upper() + phrase[1:] + "."
+    return None
+
+
+def project_of(cwd):
+    """(key, display path) of the project a session ran in, or None for scratch/home folders."""
+    if not isinstance(cwd, str) or not cwd.strip():
+        return None
+    p = cwd.strip().replace("\\", "/").rstrip("/")
+    # A worktree belongs to the repo it was made from.
+    p = re.sub(r"/\.(?:claude/worktrees|worktrees|git/worktrees)/[^/]+(?:/.*)?$", "", p, flags=re.I)
+    home = HOME.replace("\\", "/").rstrip("/")
+    if p.lower() in (home.lower(), "") or re.search(r"/(?:appdata|\.cache|tmp|temp)/|/scratch-workspaces?/", p + "/", re.I):
+        return None
+    return (p.lower() if os.name == "nt" else p), p
+
+
+def _bucket():
+    return {"ses": set(), "n": 0, "vx": set(), "ex": [], "last": "", "kinds": Counter()}
+
+
+def _fill(b, m):
+    b["ses"].add(m["sk"])
+    b["n"] += 1
+    b["vx"].add(" ".join(sorted(m["tok"])))
+    b["last"] = max(b["last"], m["day"])
+    b["kinds"].update(x.split(":", 1)[1] for x in m["keys"] if x.startswith("followup:"))
+    if m["t"] not in b["ex"] and len(b["ex"]) < 20:
+        b["ex"].append(m["t"])
+
+
+def _habit(key, b):
+    """The report entry for one habit, or None if it can't be worded as a rule."""
+    if key == "followup:":
+        verbs = {"test": "test it", "verify": "check it", "review": "review your changes", "lint": "lint it"}
+        done = [verbs[v] for v, _ in b["kinds"].most_common() if v in verbs]
+        rule = ("Before saying you're done: " + ", ".join(done[:-1])
+                + (" and " if len(done) > 1 else "") + done[-1] + ".") if done else None
+    else:
+        rule = rule_sentence(key, b["ex"])
+    if not rule:
+        return None
+    return {"key": key, "rule": rule, "n": b["n"], "ses": b["ses"], "ex": b["ex"], "last": b["last"]}
+
+
+def collect_habits(said, min_sessions=2, home_share=0.75):
+    """Habits grouped by where they apply: {None: everywhere, project key: that project only}.
+
+    A habit goes to one project when at least `home_share` of its sessions ran there;
+    otherwise it applies everywhere. A branch to target is always per project.
+    """
+    agg = {}
+    for m in said:
+        # The checks you ask for after "done" (test it, check it, review it) are one habit.
+        for k in dict.fromkeys("followup:" if k.startswith("followup:") else k for k in m["keys"]):
+            a = agg.setdefault(k, {"all": _bucket(), "p": defaultdict(_bucket)})
+            _fill(a["all"], m)
+            _fill(a["p"][m["proj"]], m)
+    groups = defaultdict(list)
+    for k, a in agg.items():
+        if k.startswith("target:"):
+            for proj, b in a["p"].items():
+                if proj and len(b["ses"]) >= min_sessions and len(b["vx"]) >= 2:
+                    h = _habit(k, b)
+                    if h:
+                        groups[proj].append(h)
+            continue
+        b = a["all"]
+        # Free-form "don't X" / "always X" phrases are noisier than the fixed shapes: ask for one more session.
+        need = min_sessions + (1 if k.startswith(("avoid:", "always:")) else 0)
+        if len(b["ses"]) < need or len(b["vx"]) < 2:
+            continue
+        h = _habit(k, b)
+        if not h:
+            continue
+        top, tb = max(a["p"].items(), key=lambda kv: len(kv[1]["ses"]))
+        home = top if top and len(tb["ses"]) >= home_share * len(b["ses"]) else None
+        groups[home].append(h)
+    for proj, hs in groups.items():
+        hs.sort(key=lambda h: (-len(h["ses"]), -h["n"]))
+        # Only one branch can be a project's default: keep the one you named most.
+        targets = [h for h in hs if h["key"].startswith("target:")]
+        if len(targets) > 1:
+            others = ", ".join(f"`{h['key'][7:]}` {h['n']} times" for h in targets[1:3])
+            targets[0]["note"] = f"here you also named {others}: edit the rule if those have their own cases"
+        # Two habits that word out the same ("Be brief." from two keys) are one habit.
+        seen, uniq = set(), []
+        for h in hs:
+            if (h["key"].startswith("target:") and h is not targets[0]) or h["rule"].lower() in seen:
+                continue
+            seen.add(h["rule"].lower())
+            uniq.append(h)
+        groups[proj] = uniq
+    return groups
+
+
+SYNC_START = "<!-- maximaize:start -->"
+SYNC_END = "<!-- maximaize:end -->"
+SYNC_HEAD = "## How I like to work (kept up to date by MaximAIze; delete a line to drop that rule for good)"
+SYNC_BLOCK = re.compile(re.escape(SYNC_START) + r".*?" + re.escape(SYNC_END) + r"(?:\r?\n)?", re.S)
+SYNC_STATE = os.path.join(DATA, "sync.json")
+TOOL_FILE = {"claude-code": "CLAUDE.md", "codex": "AGENTS.md", "gemini": "GEMINI.md"}
+GLOBAL_FILE = {"claude-code": os.path.join(HOME, ".claude", "CLAUDE.md"),
+               "codex": os.path.join(HOME, ".codex", "AGENTS.md"),
+               "gemini": os.path.join(HOME, ".gemini", "GEMINI.md")}
+
+
+def sync_targets(rows, paths, groups, here):
+    """[(file, group label, rules)]: global rules to each installed tool's global file,
+    project rules to the instruction file of each tool you used in that project."""
+    out = []
+    if groups.get(None):
+        for tool, f in GLOBAL_FILE.items():
+            if os.path.isdir(os.path.dirname(f)):
+                out.append((f, "everywhere", groups[None][:8]))
+    tools = defaultdict(set)
+    for r in rows:
+        if r["proj"]:
+            tools[r["proj"]].add(r["src"])
+    for proj, hs in groups.items():
+        if not proj or (here is not None and proj != here):
+            continue
+        root = paths[proj]
+        if not os.path.isdir(root):
+            continue  # moved or deleted since
+        root = git_root(root) or root  # agents read instruction files from the repo root down
+        names = []
+        for t in sorted(tools[proj]):
+            n = TOOL_FILE.get(t, "AGENTS.md")
+            # A CLAUDE.md that only imports AGENTS.md: write the rules where they really live.
+            cf, af = os.path.join(root, "CLAUDE.md"), os.path.join(root, "AGENTS.md")
+            if n == "CLAUDE.md" and os.path.exists(af) and "@AGENTS.md" in _read(cf):
+                n = "AGENTS.md"
+            if n not in names:
+                names.append(n)
+        for n in names:
+            out.append((os.path.join(root, n), os.path.basename(root) or root, hs[:6]))
+    return out
+
+
+VCS_MARKERS = (".git", ".hg", ".svn", ".diversion")
+
+
+def git_root(path):
+    """Root of the repository (git, Mercurial, SVN or Diversion) a folder is in."""
+    p = os.path.abspath(path)
+    while True:
+        if any(os.path.exists(os.path.join(p, v)) for v in VCS_MARKERS):
+            return p
+        up = os.path.dirname(p)
+        if up == p:
+            return None
+        p = up
+
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8", newline="") as f:  # keep the file's own line endings
+            return f.read()
+    except OSError:
+        return ""
+
+
+def sync_file(path, rules, st):
+    """New file text for one target, and what changed. st is this file's saved sync state."""
+    text = _read(path)
+    m = SYNC_BLOCK.search(text)
+    if st.get("written") and not m:
+        return text, {"status": "skipped: you removed the MaximAIze block"}
+    inside = [ln[2:].strip() for ln in (m.group(0).splitlines() if m else []) if ln.startswith("- ")]
+    written = st.get("written", [])
+    # A rule we wrote that is gone now was deleted by you: never write it again.
+    ignored = set(st.get("ignored", [])) | {r for r in written if r not in inside}
+    yours = [r for r in inside if r not in written]  # lines you added or reworded inside the block
+    outside = (SYNC_BLOCK.sub("", text) if m else text).lower()
+    ours = [r for r in rules if r not in ignored and r not in yours and r.lower() not in outside]
+    lines = yours + ours
+    nl = "\r\n" if "\r\n" in text else "\n"
+    if not lines:
+        new = SYNC_BLOCK.sub("", text) if m else text
+    else:
+        block = nl.join([SYNC_START, SYNC_HEAD] + [f"- {r}" for r in lines] + [SYNC_END]) + nl
+        if m:
+            new = text[:m.start()] + block + text[m.end():]
+        else:
+            new = text + (nl if text and not text.endswith("\n") else "") + (nl if text else "") + block
+    status = "unchanged" if new == text else ("create" if not os.path.exists(path) else "update")
+    return new, {"status": status, "added": [r for r in ours if r not in inside], "kept": [r for r in ours if r in inside],
+                 "yours": yours, "dropped": sorted(ignored & set(rules)), "written": ours,
+                 "ignored": sorted(ignored)}
+
+
+def run_sync(a, sources):
+    rows, said, paths = session_stats(sources, a.project)
+    groups = collect_habits(said)
+    here = None
+    if a.here:
+        pr = project_of(os.getcwd())
+        here = pr[0] if pr else ""
+    targets = sync_targets(rows, paths, groups, here)
+    try:
+        state = json.load(open(SYNC_STATE, encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    files = state.setdefault("files", {})
+    print("MaximAIze rule sync" + ("" if a.write else " (preview: nothing written; add --write to apply)"))
+    if not targets:
+        print("No rule repeated across 2+ sessions yet, or no instruction file to put it in.")
+        return
+    changed = 0
+    for path, label, hs in targets:
+        key = os.path.normcase(os.path.abspath(path))
+        new, d = sync_file(path, [h["rule"] for h in hs], files.get(key, {}))
+        git = " - under version control, shows in your diff" if label != "everywhere" and any(
+            os.path.exists(os.path.join(os.path.dirname(path), v)) for v in VCS_MARKERS) else ""
+        print(f"\n{os.path.normpath(path)}  [{d['status']}]  {label}{git}")
+        notes = {h["rule"]: h.get("note") for h in hs}
+        for r in d.get("added", []):
+            print(f"  + {r}" + (f"  ({notes[r]})" if notes.get(r) else ""))
+        for r in d.get("kept", []):
+            print(f"  = {r}")
+        for r in d.get("yours", []):
+            print(f"  ~ {r}  (yours, kept as is)")
+        for r in d.get("dropped", []):
+            print(f"  - {r}  (you deleted it, staying out)")
+        if a.write and d["status"] in ("create", "update"):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(new)
+            changed += 1
+        if a.write and "written" in d:
+            files[key] = {"written": d["written"], "ignored": d["ignored"]}
+    if a.write:
+        os.makedirs(DATA, exist_ok=True)
+        json.dump(state, open(SYNC_STATE, "w", encoding="utf-8"), indent=1)
+        print(f"\nWrote {changed} file(s). Delete a line inside a MaximAIze block to drop that rule for good.")
+    else:
+        print("\n+ new  = already there  ~ yours  - deleted by you. Run again with --write to apply.")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--path", action="append", default=[], help="extra file/dir/glob (repeatable)")
@@ -370,7 +1028,33 @@ def main():
     ap.add_argument("--project", help="only sessions whose path/cwd contains this string")
     ap.add_argument("--min-sessions", type=int, default=2, help="separate sessions before a rule counts as recurring")
     ap.add_argument("--stale-days", type=int, default=90, help="flag rules not seen for this many days")
+    ap.add_argument("--stats", action="store_true",
+                    help="print corrections per session before vs after you started using MaximAIze; writes nothing")
+    ap.add_argument("--since", help="with --stats: the day you started (YYYY-MM-DD); default: first miner run")
+    ap.add_argument("--json", action="store_true", help="with --stats: print JSON instead of markdown")
+    ap.add_argument("--profile", action="append", default=[],
+                    help="with --stats: profile file(s) to check rules from (default: global + ./.maximaize)")
+    ap.add_argument("--sync", action="store_true",
+                    help="preview the rules you keep repeating, grouped into global and per-project files")
+    ap.add_argument("--write", action="store_true", help="with --sync: write them (a marked block in each file)")
+    ap.add_argument("--here", action="store_true", help="with --sync: global files and the current project only")
+    ap.add_argument("--rules", action="store_true",
+                    help="only the rule check, short, for the agent's weekly profile refresh (implies --stats)")
     a = ap.parse_args()
+
+    sources = {k: list(v) for k, v in DEFAULT_SOURCES.items()}
+    for p in a.path:
+        p = os.path.expanduser(p)
+        sources.setdefault("extra", []).extend(
+            [os.path.join(p, "**", "*.json*")] if os.path.isdir(p) else [p])
+    if a.sync:
+        return run_sync(a, sources)
+    if a.stats or a.rules:
+        return run_stats(a, sources)
+    if not os.path.exists(INSTALLED):
+        os.makedirs(DATA, exist_ok=True)
+        with open(INSTALLED, "w", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d") + "\n")
 
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     # State and the cluster store live next to the digest, so a --project run
@@ -394,12 +1078,6 @@ def main():
             state = json.load(open(state_path))
         except ValueError:
             state = {}
-
-    sources = {k: list(v) for k, v in DEFAULT_SOURCES.items()}
-    for p in a.path:
-        p = os.path.expanduser(p)
-        sources.setdefault("extra", []).extend(
-            [os.path.join(p, "**", "*.json*")] if os.path.isdir(p) else [p])
 
     clusters = store["msgs"] if store else []
     habits = store["habits"] if store else {}
