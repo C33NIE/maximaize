@@ -7,7 +7,8 @@ preference signal (corrections, "always/never", style asks), and writes a
 small digest the agent turns into a preference profile.
 
 Token-saving design:
-  * Incremental: remembers file mtimes in state.json, only re-reads new/changed files.
+  * Incremental: each history file is parsed once, by a few processes in parallel, and
+    the little that matters is cached (secrets redacted) in cache.json for every command.
   * Strips tool results, system wrappers, pasted logs, secrets.
   * Groups differently-worded versions of the same ask and counts how many
     separate sessions each appeared in (persisted in digest.clusters.json), so
@@ -19,6 +20,7 @@ Token-saving design:
   * Keeps only the highest-signal groups up to --budget characters.
 
 Usage:
+  python3 mine_history.py --refresh --here --write  # everything the weekly refresh needs, in one run
   python3 mine_history.py                 # scan default locations
   python3 mine_history.py --path ~/exports/chatgpt.json --budget 8000
   python3 mine_history.py --full          # ignore state, rescan everything
@@ -29,10 +31,12 @@ Output: ~/.maximaize/digest.md (override with --out). --stats/--rules/--sync pri
 --sync --write edits just the marked MaximAIze block in each instruction file.
 """
 import argparse, glob, hashlib, json, os, re, sys, time
+from concurrent.futures import ProcessPoolExecutor
 from collections import Counter, defaultdict
 
 HOME = os.path.expanduser("~")
-STORE_VERSION = 2
+STORE_VERSION = 3
+CACHE_VERSION = 1  # bump when read_events or the patterns it uses change
 DATA = os.path.join(HOME, ".maximaize")
 DEFAULT_SOURCES = {
     "claude-code": [os.path.join(HOME, ".claude", "projects", "**", "*.jsonl")],
@@ -45,7 +49,14 @@ DEFAULT_SOURCES = {
 CORRECTION = re.compile(r"\b(no[,.!]|nope|wrong|not what|i said|i meant|instead|actually|undo|revert|stop|don'?t|do not|shouldn'?t|why did you|that'?s not|didn'?t ask|too (long|short|verbose|much)|again)\b", re.I)
 RULE = re.compile(r"\b(always|never|prefer|i like|i want|i hate|make sure|from now on|every time|by default|please use|use .* instead|keep it|remember)\b", re.I)
 STYLE = re.compile(r"\b(brief|concise|short|detailed|explain|comments?|tests?|typescript|python|tabs|spaces|naming|format|style|commit|branch|pr\b|readme|docs?|emoji|markdown|bullet)\b", re.I)
-NOISE = re.compile(r"^\s*(<command-|<local-command|<system-reminder|<user-prompt|<[a-z][a-z0-9-]*-command>|caveat:|\[request interrupted)", re.I)
+# Messages in the user's slot that no person typed: app events, scheduled prompts,
+# instruction files, summaries of earlier context, briefs written by another session.
+NOISE = re.compile(
+    r"^\s*(<command-|<local-command|<system-reminder|<user-prompt|<[a-z][a-z0-9-]*-command>|caveat:|\[request interrupted"
+    r"|<(?:task-notification|scheduled-task|[a-z-]+-event|environment_context|user_instructions|turn_aborted"
+    r"|permissions instructions|skill)\b"
+    r"|# agents\.md instructions for|this session is being continued from a previous conversation"
+    r"|(?:background|task) \(from the session that started this)", re.I)
 PASTE = re.compile(r"<pasted_content[^>]*>.*?(</pasted_content[^>]*>|$)", re.I | re.S)
 SECRET = re.compile(r"(sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{10,}|eyJ[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{10,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,})")
 INTERRUPT = re.compile(r"\[request interrupted by user", re.I)
@@ -91,7 +102,7 @@ def user_msgs_from_obj(o):
         return
     # Claude Code: {"type":"user","message":{"role":"user","content":...}}
     if o.get("type") == "user" and isinstance(o.get("message"), dict):
-        if o.get("isMeta") or o.get("isSidechain"):
+        if o.get("isMeta") or o.get("isSidechain") or o.get("isCompactSummary"):
             return
         yield text_of(o["message"].get("content")), o.get("cwd")
         return
@@ -147,6 +158,9 @@ def read_records(path):
             if path.endswith(".jsonl"):
                 for line in f:
                     line = line.strip()
+                    # Tool output is most of the bytes and never something you typed.
+                    if '"type":"tool_result"' in line and '"type":"text"' not in line:
+                        continue
                     if line:
                         try:
                             yield json.loads(line)
@@ -262,7 +276,9 @@ _MANNER = {"thoroughly": "thorough", "be brief": "brief", "keep it brief": "brie
            "in detail": "detailed"}
 APPROVAL = re.compile(r"^\s*(yes|yeah|yep|yup|sure|ok|okay|go ahead|do it|alright|please do)\b", re.I)
 PREFER = re.compile(r"\b(?:use|with|prefer)\s+([\w.+#-]+)\s+(?:instead of|over|rather than|not)\s+([\w.+#-]+)", re.I)
-VERIFY = re.compile(r"\b(test(?:s|ing|ed)?|check(?! out)|verify|review|lint|does it work)\b", re.I)
+# "check if cohere has that" and "check #175" ask for something new, not for proof of the last answer.
+VERIFY = re.compile(r"\b(test(?:s|ing|ed)?|check(?!\s+(?:#|(?:out|if|whether|for|what|which|when|how|why)\b))"
+                    r"|verify|review|lint|does it work)\b", re.I)
 _VERIFY = {"tests": "test", "testing": "test", "tested": "test", "does it work": "test", "check": "verify"}
 # You (or someone else) doing the check yourself is not asking the agent to do it.
 SELF = re.compile(r"\b(i'?ll|i will|myself|i have|i've|already|i did|i ran|he|she|they|"
@@ -284,57 +300,78 @@ def words(t):
     return out
 
 
+def excerpt(t, m, width=90):
+    """The part of a message around a match, so a long message still shows why it counted."""
+    if len(t) <= width:
+        return t.strip()
+    a = max(0, min(m.start() - (width - (m.end() - m.start())) // 2, len(t) - width))
+    b = min(len(t), a + width)
+    if a:
+        a = t.find(" ", a, m.start() + 1) + 1 or a
+    if b < len(t):
+        b = max(t.rfind(" ", m.end(), b), m.end())
+    return ("..." if a else "") + t[a:b].strip() + ("..." if b < len(t) else "")
+
+
 def signatures(t):
-    """(key, label) pairs for the durable constraints stated in one message.
+    """(key, label, excerpt) for the durable constraints stated in one message.
 
     Questions ("won't that push to prod?") are skipped: they ask, they don't direct.
     """
-    t = " ".join(x for x in re.findall(r"[^.!?\n]+[.!?\n]?", t) if not x.rstrip().endswith("?"))
+    t = "".join(" " if x.rstrip().endswith("?") else x for x in re.findall(r"[^.!?\n]*[.!?\n]|[^.!?\n]+", t))
     out = []
+
+    def hit(m, key, label):
+        out.append((key, label, excerpt(t, m)))
+
     for m in TARGET.finditer(t):
         b = m.group(1).lower()
         b = _BR.get(b, b)
-        out.append((f"target:{b}", f"work targets {b}"))
-    if NEW_BRANCH.search(t):
-        out.append(("newbranch", "do changes on a new branch"))
+        hit(m, f"target:{b}", f"work targets {b}")
+    m = NEW_BRANCH.search(t)
+    if m:
+        hit(m, "newbranch", "do changes on a new branch")
     for rx, kind, verb in ((AVOID, "avoid", "don't"), (ALWAYS, "always", "always")):
         for m in rx.finditer(t):
             w = words(m.group(1))[:3]
             if w and len(w[0]) > 2 and w[0] not in _NOT_A_RULE:
-                out.append((f"{kind}:{' '.join(w)}", f"{verb} {' '.join(w)}"))
+                hit(m, f"{kind}:{' '.join(w)}", f"{verb} {' '.join(w)}")
     for m in TOO.finditer(t):
         v = (m.group(1) or m.group(2)).lower()
         v = _TOO.get(v, v)
-        out.append((f"too:{v}", f"too {v} (complaint)" if v != "over-engineered" else "don't over-engineer"))
+        hit(m, f"too:{v}", f"too {v} (complaint)" if v != "over-engineered" else "don't over-engineer")
     for m in MANNER.finditer(t):
         v = m.group(1).lower()
         v = _MANNER.get(v, v)
-        out.append((f"manner:{v}", f"be {v}"))
+        hit(m, f"manner:{v}", f"be {v}")
     for m in PREFER.finditer(t):
         x, y = m.group(1).lower(), m.group(2).lower()
         if x not in STOP and y not in STOP:
-            out.append((f"prefer:{x}>{y}", f"use {x}, not {y}"))
+            hit(m, f"prefer:{x}>{y}", f"use {x}, not {y}")
     seen, uniq = set(), []
-    for k, lab in out:
-        if k not in seen:
-            seen.add(k)
-            uniq.append((k, lab))
+    for h in out:
+        if h[0] not in seen:
+            seen.add(h[0])
+            uniq.append(h)
     return uniq
 
 
 def followup(t, prev):
-    """You asked for a check right after the agent finished: it should have done it unasked."""
+    """You asked for a check right after the agent finished: it should have done it unasked.
+
+    prev: None before the agent's first reply, else whether its last reply ended in a question.
+    """
     if prev is None or len(t) > 120 or SELF.search(t):
         return None
     # "yes, test it" answers the agent's own offer: the agent was already on it.
-    if APPROVAL.match(t) and prev.rstrip().endswith("?"):
+    if APPROVAL.match(t) and prev:
         return None
     m = VERIFY.search(t)
     if not m or m.start() > 40:
         return None
     v = m.group(1).lower()
     v = _VERIFY.get(v, v)
-    return (f"followup:{v}", f"{v} before saying done (you kept asking)")
+    return (f"followup:{v}", f"{v} before saying done (you kept asking)", excerpt(t, m))
 
 
 def is_chore(t, sigs):
@@ -427,75 +464,183 @@ def canon_tokens(t):
     return {_CANON.get(w, w) for w in tokens(t)} - _RULE_FILLER
 
 
+def read_events(path):
+    """The little that matters in one history file, small enough to cache:
+
+    {"cwd": {session: folder}, "ext": {file extension: times touched}, "ev": [event, ...]} with events
+      ["u", session, day, stamp, text]  something you typed (secrets and pastes already removed)
+      ["i", session, day]               you interrupted the agent
+      ["a", session, day, asked, n]     n agent replies in a row; asked = the last one ends in "?"
+      ["x", session, day]               the agent read the profile or ran the skill
+    day is None when the record has no date.
+    """
+    cwd, ext, ev, sid, typed = {}, Counter(), [], None, False
+    for o in read_records(path):
+        p = o.get("payload") if isinstance(o, dict) else None
+        p = p if isinstance(p, dict) else {}
+        # Codex names the session once, in the first record; the rest of the file belongs to it.
+        if o.__class__ is dict and o.get("type") == "session_meta" and sid is None and isinstance(p.get("id"), str):
+            sid = p["id"]
+        sk = session_key(o, path)
+        if sid and (sk == path or o.get("type") == "session_meta"):
+            sk = sid
+        if sk not in cwd and isinstance(o, dict) and (o.get("cwd") or p.get("cwd")):
+            cwd[sk] = o.get("cwd") or p.get("cwd")
+        for fp in tool_files(o):
+            e = os.path.splitext(fp)[1].lower()
+            if e:
+                ext[e] += 1
+        day = date_of(o, None)
+        if used_maximaize(o):
+            ev.append(["x", sk, day])
+        reply = assistant_text(o)
+        if reply:
+            asked = reply.rstrip().endswith("?")
+            if ev and ev[-1][0] == "a" and ev[-1][1] == sk:
+                ev[-1][3], ev[-1][4] = asked, ev[-1][4] + 1
+            else:
+                ev.append(["a", sk, day, asked, 1])
+            continue
+        live = p.get("type") == "user_message"
+        typed = typed or live
+        for t, _ in user_msgs_from_obj(o):
+            if not t or not t.strip():
+                continue
+            if INTERRUPT.search(t):
+                ev.append(["i", sk, day])
+            elif not NOISE.search(t):
+                t = re.sub(r"```.*?```", "[code]", SECRET.sub("[redacted]", PASTE.sub(" [paste] ", t)), flags=re.S)
+                ev.append(["u", sk, day, msg_time(o), t[:4000]] + (["log"] if p and not live else []))
+    # Codex logs each message twice, as typed and as sent to the model (with wrappers): keep the typed one.
+    ev = [e[:5] for e in ev if not (typed and len(e) > 5)]
+    return {"cwd": cwd, "ext": dict(ext), "ev": ev}
+
+
+def write_json(path, data):
+    """Write through a temp file, so an interrupted run can't leave half a file."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def parse_files(paths, size):
+    """read_events for each path; several processes when there is a lot to read."""
+    workers = min(4, (os.cpu_count() or 2) // 2)
+    paths = sorted(paths, key=lambda p: -size[p])  # big files first, so no worker is left with one at the end
+    if workers > 1 and sum(size[p] for p in paths) > 50e6:
+        try:
+            with ProcessPoolExecutor(workers) as ex:
+                return dict(zip(paths, ex.map(read_events, paths)))
+        except (OSError, ImportError, RuntimeError):
+            pass  # no process pool here (some sandboxes): read one by one
+    return {p: read_events(p) for p in paths}
+
+
+_LOADED = {}
+
+
+def load(sources, project=None):
+    """[(source, path, mtime, read_events result)] for every history file, from the cache where unchanged."""
+    memo = json.dumps([sources, project], sort_keys=True)
+    if memo in _LOADED:
+        return _LOADED[memo]
+    cache_path = os.path.join(DATA, "cache.json")
+    cache = read_json(cache_path)
+    known = cache.get("files", {}) if cache.get("v") == CACHE_VERSION else {}
+    found, mt, size = [], {}, {}
+    for src, globs in sources.items():
+        for path in dict.fromkeys(p for g in globs for p in glob.glob(g, recursive=True)):
+            if path in mt or (project and project not in path):
+                continue
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            mt[path], size[path] = st.st_mtime, st.st_size
+            found.append((src, path))
+    todo = [p for p in mt if p not in known or known[p][:2] != [mt[p], size[p]]]
+    for p, data in parse_files(todo, size).items():
+        known[p] = [mt[p], size[p], data]
+    gone = [p for p in known if p not in mt and not os.path.exists(p)]
+    for p in gone:  # you deleted that history: don't keep a copy
+        del known[p]
+    if todo or gone:
+        try:
+            write_json(cache_path, {"v": CACHE_VERSION, "files": known})
+        except OSError:
+            pass  # read-only home: just slower next time
+    out = [(src, p, mt[p], known[p][2]) for src, p in found]
+    # Codex also lists every prompt in history.jsonl: skip those whose full session is here.
+    full = {e[1] for src, p, _, d in out if src == "codex" and os.path.basename(p) != "history.jsonl" for e in d["ev"]}
+    out = [(src, p, m, dict(d, ev=[e for e in d["ev"] if e[1] not in full])
+            if src == "codex" and os.path.basename(p) == "history.jsonl" else d) for src, p, m, d in out]
+    _LOADED[memo] = out
+    return out
+
+
 def session_stats(sources, project):
     """Per-session rows, every message that states a constraint, and project key -> display path."""
     rows, seen, said, cwds, paths = {}, set(), [], {}, {}
-    for src, globs in sources.items():
-        for g in globs:
-            for path in glob.glob(g, recursive=True):
-                if project and project not in path:
-                    continue
-                try:
-                    fallback_day = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
-                except OSError:
-                    continue
-                last_reply = {}
-                for o in read_records(path):
-                    sk = src + "|" + session_key(o, path)
-                    if sk not in cwds and isinstance(o, dict):
-                        pl = o.get("payload")
-                        cwd = o.get("cwd") or (pl.get("cwd") if isinstance(pl, dict) else None)
-                        if cwd:
-                            cwds[sk] = project_of(cwd)
-                    if used_maximaize(o):
-                        rows.setdefault(sk, new_row(date_of(o, fallback_day)))["used"] = True
-                    reply = assistant_text(o)
-                    if reply:
-                        last_reply[sk] = reply
-                        if sk in rows:
-                            rows[sk]["replies"] += 1
-                        continue
-                    day, stamp = date_of(o, fallback_day), msg_time(o)
-                    for t, _ in user_msgs_from_obj(o):
-                        if not t or not t.strip():
-                            continue
-                        r = rows.setdefault(sk, new_row(day))
-                        r["day"] = min(r["day"], day)
-                        if INTERRUPT.search(t):
-                            r["interrupts"] += 1
-                            continue
-                        if NOISE.search(t):
-                            continue
-                        if USED_TEXT.search(t):
-                            r["used"] = True
-                        t = clean(t, 2000)
-                        if not t:
-                            continue
-                        # A resumed session copies earlier messages, timestamps and all.
-                        mid = hashlib.md5((stamp + "|" + t.lower()).encode()).hexdigest() if stamp else None
-                        if mid and mid in seen:
-                            continue
-                        if mid:
-                            seen.add(mid)
-                        r["msgs"] += 1
-                        prev = last_reply.get(sk)
-                        # "Yes, revert it" accepts the agent's offer; it doesn't correct it.
-                        pushed = (prev is not None and len(t) <= 400 and PUSHBACK.search(t)
-                                  and not APPROVAL.match(t))
-                        if pushed:
-                            r["pushback"] += 1
-                        fu = followup(t, prev)
-                        if fu:
-                            r["followups"] += 1
-                        if len(t) <= 400:
-                            keys = [k for k, _ in signatures(t)] + ([fu[0]] if fu else [])
-                            # "I merged it into dev" / "how's the test going?" report or ask;
-                            # they don't tell the agent where to work or what to check.
-                            if REPORT.search(t) or "?" in t:
-                                keys = [k for k in keys if not k.startswith(("target:", "followup:"))]
-                            if keys or pushed:
-                                said.append({"sk": sk, "day": day, "t": t, "keys": keys, "pushed": bool(pushed),
-                                             "tok": canon_tokens(t)})
+    for src, path, mt, data in load(sources, project):
+        fallback_day = time.strftime("%Y-%m-%d", time.localtime(mt))
+        for k, cwd in data["cwd"].items():
+            cwds.setdefault(src + "|" + k, project_of(cwd))
+        asked = {}  # session -> did the agent's latest reply end in a question?
+        for e in data["ev"]:
+            what, sk, day = e[0], src + "|" + e[1], e[2] or fallback_day
+            r = rows.setdefault(sk, new_row(day))
+            if what == "x":
+                r["used"] = True
+                continue
+            if what == "a":
+                asked[sk] = e[3]
+                r["replies"] += e[4]
+                continue
+            r["day"] = min(r["day"], day)
+            if what == "i":
+                r["interrupts"] += 1
+                continue
+            stamp, t = e[3], e[4]
+            if USED_TEXT.search(t):
+                r["used"] = True
+            t = clean(t, 2000)
+            if not t:
+                continue
+            # A resumed session copies earlier messages, timestamps and all.
+            mid = hashlib.md5((stamp + "|" + t.lower()).encode()).hexdigest() if stamp else None
+            if mid and mid in seen:
+                continue
+            if mid:
+                seen.add(mid)
+            r["msgs"] += 1
+            prev = asked.get(sk)
+            # "Yes, revert it" accepts the agent's offer; it doesn't correct it.
+            pushed = (prev is not None and len(t) <= 400 and PUSHBACK.search(t) and not APPROVAL.match(t))
+            if pushed:
+                r["pushback"] += 1
+            fu = followup(t, prev)
+            if fu:
+                r["followups"] += 1
+            if len(t) <= 400:
+                keys = [k for k, _, _ in signatures(t)] + ([fu[0]] if fu else [])
+                # "I merged it into dev" / "how's the test going?" report or ask;
+                # they don't tell the agent where to work or what to check.
+                if REPORT.search(t) or "?" in t:
+                    keys = [k for k in keys if not k.startswith(("target:", "followup:"))]
+                if keys or pushed:
+                    said.append({"sk": sk, "day": day, "t": t, "keys": keys, "pushed": bool(pushed),
+                                 "tok": canon_tokens(t)})
     # Only sessions where the agent answered at least once can show a correction.
     keep = {k for k, r in rows.items() if r["msgs"] and r["replies"]}
     for k in keep:
@@ -537,7 +682,8 @@ def profile_rules(paths):
     out = []
     for path in paths:
         try:
-            lines = open(os.path.expanduser(path), encoding="utf-8").read().splitlines()
+            with open(os.path.expanduser(path), encoding="utf-8") as f:
+                lines = f.read().splitlines()
         except OSError:
             continue
         section = ""
@@ -648,6 +794,10 @@ def print_rule_check(rules, profiles):
               + " (leave these rules as they are)")
 
 
+def profile_files(a):
+    return a.profile or [os.path.join(DATA, "profile.md"), os.path.join(".maximaize", "profile.md")]
+
+
 def run_stats(a, sources):
     since = a.since or install_date()
     try:
@@ -656,7 +806,7 @@ def run_stats(a, sources):
     except ValueError:
         sys.exit(f"--since must be a real date as YYYY-MM-DD, got {since!r}")
     rows, said, _ = session_stats(sources, a.project)
-    profiles = a.profile or [os.path.join(DATA, "profile.md"), os.path.join(".maximaize", "profile.md")]
+    profiles = profile_files(a)
     rules = rule_report(profile_rules(profiles), rows, said, since)
     if a.rules:
         return print_rule_check(rules, profiles)
@@ -975,13 +1125,10 @@ def run_sync(a, sources):
     groups = collect_habits(said)
     here = None
     if a.here:
-        pr = project_of(os.getcwd())
+        pr = project_of(git_root(os.getcwd()) or os.getcwd())
         here = pr[0] if pr else ""
     targets = sync_targets(rows, paths, groups, here)
-    try:
-        state = json.load(open(SYNC_STATE, encoding="utf-8"))
-    except (OSError, ValueError):
-        state = {}
+    state = read_json(SYNC_STATE)
     files = state.setdefault("files", {})
     print("MaximAIze rule sync" + ("" if a.write else " (preview: nothing written; add --write to apply)"))
     if not targets:
@@ -1011,18 +1158,62 @@ def run_sync(a, sources):
         if a.write and "written" in d:
             files[key] = {"written": d["written"], "ignored": d["ignored"]}
     if a.write:
-        os.makedirs(DATA, exist_ok=True)
-        json.dump(state, open(SYNC_STATE, "w", encoding="utf-8"), indent=1)
+        write_json(SYNC_STATE, state)
         print(f"\nWrote {changed} file(s). Delete a line inside a MaximAIze block to drop that rule for good.")
     else:
         print("\n+ new  = already there  ~ yours  - deleted by you. Run again with --write to apply.")
 
 
+SECTION_OF = {"too": "Communication", "manner": "Communication", "prefer": "Code style"}
+
+
+def draft_profile(sources, path):
+    """First profile, from the habits that apply everywhere, so the skill is useful from the first run."""
+    _, said, _ = session_stats(sources, None)
+    today = time.strftime("%Y-%m-%d")
+    sections = {"Communication": [], "Workflow": [], "Code style": []}
+    for h in collect_habits(said).get(None, [])[:12]:
+        kind, _, val = h["key"].partition(":")
+        sec = "Workflow" if val in ("thorough", "polished", "step by step") else SECTION_OF.get(kind, "Workflow")
+        sections[sec].append(f"- {h['rule']} (sessions {len(h['ses'])}, last {h['last'][:7]}, since {today})")
+    n = sum(map(len, sections.values()))
+    used = ", ".join(sorted({m["sk"].split("|")[0] for m in said})) or "none yet"
+    lines = ["# MaximAIze profile", f"Updated: {today} · sources: {used}"]
+    for name, rules in sections.items():
+        if rules:
+            lines += ["", f"## {name}"] + rules
+    lines += ["", "## Assumption defaults (used instead of asking)",
+              "- Ambiguous scope -> smallest change that meets the ask"]
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "x", encoding="utf-8") as f:  # never overwrites a profile
+        f.write("\n".join(lines) + "\n")
+    return n
+
+
+def run_refresh(a, sources):
+    """The whole weekly refresh in one run: digest, rule check, sync, and a first profile if there is none."""
+    run_mine(a, sources)
+    with open(a.out, encoding="utf-8") as f:
+        print("\n" + f.read())
+    profile = os.path.join(DATA, "profile.md")
+    if os.path.exists(profile):
+        a.rules = True
+        run_stats(a, sources)
+    else:
+        n = draft_profile(sources, profile)
+        print(f"profile: wrote a first draft with {n} rule(s) to {profile}. Tidy it using the digest above.")
+    print()
+    run_sync(a, sources)
+
+
 def main():
+    # User text can hold any character; a Windows console or pipe may not.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--path", action="append", default=[], help="extra file/dir/glob (repeatable)")
     ap.add_argument("--out", default=os.path.join(DATA, "digest.md"))
-    ap.add_argument("--budget", type=int, default=10000, help="max chars of quoted messages")
+    ap.add_argument("--budget", type=int, default=6000, help="max chars of quoted messages")
     ap.add_argument("--maxlen", type=int, default=280, help="max chars per quoted message")
     ap.add_argument("--full", action="store_true", help="ignore incremental state")
     ap.add_argument("--project", help="only sessions whose path/cwd contains this string")
@@ -1040,6 +1231,9 @@ def main():
     ap.add_argument("--here", action="store_true", help="with --sync: global files and the current project only")
     ap.add_argument("--rules", action="store_true",
                     help="only the rule check, short, for the agent's weekly profile refresh (implies --stats)")
+    ap.add_argument("--refresh", action="store_true",
+                    help="weekly refresh in one run: digest + rule check + sync (add --here --write), "
+                         "and a draft profile if there is none")
     a = ap.parse_args()
 
     sources = {k: list(v) for k, v in DEFAULT_SOURCES.items()}
@@ -1047,10 +1241,17 @@ def main():
         p = os.path.expanduser(p)
         sources.setdefault("extra", []).extend(
             [os.path.join(p, "**", "*.json*")] if os.path.isdir(p) else [p])
+    if a.refresh:
+        return run_refresh(a, sources)
     if a.sync:
         return run_sync(a, sources)
     if a.stats or a.rules:
         return run_stats(a, sources)
+    run_mine(a, sources)
+
+
+def run_mine(a, sources):
+    """Update the message store with new sessions and write the digest."""
     if not os.path.exists(INSTALLED):
         os.makedirs(DATA, exist_ok=True)
         with open(INSTALLED, "w", encoding="utf-8") as f:
@@ -1062,22 +1263,12 @@ def main():
     default_out = a.out == os.path.join(DATA, "digest.md")
     state_path = os.path.join(DATA, "state.json") if default_out else os.path.splitext(a.out)[0] + ".state.json"
     clusters_path = os.path.splitext(a.out)[0] + ".clusters.json"
-    store = None
-    if os.path.exists(clusters_path):
-        try:
-            store = json.load(open(clusters_path, encoding="utf-8"))
-        except ValueError:
-            store = None
+    store = read_json(clusters_path)
     # No store yet, or one from an older version: rescan everything so session
     # counts cover all history, not just sessions added since last time.
-    if a.full or not isinstance(store, dict) or store.get("v") != STORE_VERSION:
+    if a.full or store.get("v") != STORE_VERSION:
         a.full, store = True, None
-    state = {}
-    if not a.full and os.path.exists(state_path):
-        try:
-            state = json.load(open(state_path))
-        except ValueError:
-            state = {}
+    state = {} if a.full else read_json(state_path)
 
     clusters = store["msgs"] if store else []
     habits = store["habits"] if store else {}
@@ -1122,74 +1313,55 @@ def main():
             c["rep"], c["rs"] = t, s  # keep the clearest wording; tokens stay as grouped
         touched.add(best)
 
-    def add_habit(key, label, t, sk, day, mid):
+    def add_habit(key, label, ex, t, sk, day, mid):
         h = habits.setdefault(key, {"label": label, "ses": set(), "mh": set(), "vx": set(),
                                     "ex": [], "first": day, "last": day})
         h["ses"].add(sk)
         h["mh"].add(mid)
         h["vx"].add(hashlib.md5(" ".join(sorted(tokens(t))).encode()).hexdigest()[:8])
         h["first"], h["last"] = min(h["first"], day), max(h["last"], day)
-        ex = t if len(t) <= 100 else t[:97] + "..."
         if ex not in h["ex"] and len(h["ex"]) < 3:
             h["ex"].append(ex)
         touched_h.add(key)
 
     files_seen, per_src, touched, touched_h, run_sessions = Counter(), Counter(), set(), set(), set()
     interrupts, files, new_state = 0, 0, dict(state)
-    for src, globs in sources.items():
-        for g in globs:
-            for path in glob.glob(g, recursive=True):
-                try:
-                    mt = os.path.getmtime(path)
-                except OSError:
-                    continue
-                if state.get(path) == mt:
-                    continue
-                if a.project and a.project not in path:
-                    continue
-                new_state[path] = mt
-                files += 1
-                fallback_day = time.strftime("%Y-%m-%d", time.localtime(mt))
-                last_reply = {}  # session -> the agent's latest visible reply
-                for o in read_records(path):
-                    for fp in tool_files(o):
-                        ext = os.path.splitext(fp)[1].lower()
-                        if ext:
-                            files_seen[ext] += 1
-                    sk = hashlib.md5((src + "|" + session_key(o, path)).encode()).hexdigest()[:10]
-                    reply = assistant_text(o)
-                    if reply:
-                        last_reply[sk] = reply
-                        continue
-                    day, stamp = date_of(o, fallback_day), msg_time(o)
-                    for t, cwd in user_msgs_from_obj(o):
-                        if not t or not t.strip():
-                            continue
-                        if INTERRUPT.search(t):
-                            interrupts += 1
-                            continue
-                        if NOISE.search(t):
-                            continue
-                        per_src[src] += 1
-                        run_sessions.add(sk)
-                        t = clean(t, a.maxlen)
-                        if not t:
-                            continue
-                        # Same text at the same instant is one message, even if a resumed
-                        # session copied it into another file. A long message repeated word
-                        # for word is a copy (forks restamp it), not a habit.
-                        key = "" if len(t) > 80 else (stamp or sk)
-                        mid = hashlib.md5((key + "|" + t.lower()).encode()).hexdigest()[:12]
-                        if mid in seen_ids:
-                            continue
-                        seen_ids.add(mid)
-                        sigs = signatures(t)
-                        fu = followup(t, last_reply.get(sk))
-                        for k, lab in sigs + ([fu] if fu else []):
-                            add_habit(k, lab, t, sk, day, mid)
-                        s = score(t)
-                        if s > 0:
-                            add(t, s, src, sk, day, mid)
+    for src, path, mt, data in load(sources, a.project):
+        if state.get(path) == mt:
+            continue
+        new_state[path] = mt
+        files += 1
+        fallback_day = time.strftime("%Y-%m-%d", time.localtime(mt))
+        files_seen.update(data["ext"])
+        asked = {}  # session -> did the agent's latest reply end in a question?
+        for e in data["ev"]:
+            if e[0] == "a":
+                asked[e[1]] = e[3]
+            interrupts += e[0] == "i"
+            if e[0] != "u":
+                continue
+            sk = hashlib.md5((src + "|" + e[1]).encode()).hexdigest()[:10]
+            day, stamp = e[2] or fallback_day, e[3]
+            per_src[src] += 1
+            run_sessions.add(sk)
+            t = clean(e[4], a.maxlen)
+            if not t:
+                continue
+            # Same text at the same instant is one message, even if a resumed
+            # session copied it into another file. A long message repeated word
+            # for word is a copy (forks restamp it), not a habit.
+            key = "" if len(t) > 80 else (stamp or sk)
+            mid = hashlib.md5((key + "|" + t.lower()).encode()).hexdigest()[:12]
+            if mid in seen_ids:
+                continue
+            seen_ids.add(mid)
+            sigs = signatures(t)
+            fu = followup(t, asked.get(e[1]))
+            for k, lab, ex in sigs + ([fu] if fu else []):
+                add_habit(k, lab, ex, t, sk, day, mid)
+            s = score(t)
+            if s > 0:
+                add(t, s, src, sk, day, mid)
 
     # Keep the store bounded: forget the oldest one-session clusters first.
     if len(clusters) > 5000:
@@ -1201,13 +1373,12 @@ def main():
         clusters_kept = clusters
 
     def save():
-        os.makedirs(DATA, exist_ok=True)
-        json.dump(new_state, open(state_path, "w"))
         out = {"v": STORE_VERSION,
                "msgs": [dict(c, ses=sorted(c["ses"]), mh=sorted(c["mh"])) for c in clusters_kept],
                "habits": {k: dict(h, ses=sorted(h["ses"]), mh=sorted(h["mh"]), vx=sorted(h["vx"]))
                           for k, h in habits.items()}}
-        json.dump(out, open(clusters_path, "w", encoding="utf-8"))
+        write_json(clusters_path, out)
+        write_json(state_path, new_state)  # last: a crash before this only means re-reading
 
     if not touched and not touched_h and os.path.exists(a.out):
         save()
@@ -1233,13 +1404,19 @@ def main():
         return f"- [{tag}] {c['rep']}"
 
     def hline(h):
-        ex = " · ".join(f'"{e[:90]}"' for e in h["ex"][:2])
+        ex = " · ".join(f'"{e}"' for e in h["ex"][:2])
         tag = (f"{h['label']} · {plural(len(h['ses']), 'session')} · "
                f"{plural(len(h['vx']), 'different request')} · last {h['last']}{stale(h['last'])}")
         return f"- [{tag}] e.g. {ex}"
 
     def chore(c):
         return is_chore(c["rep"], signatures(c["rep"]))
+
+    rule_toks = [canon_tokens(r[0]) for r in profile_rules(profile_files(a))]
+
+    def touches_rule(t):
+        tok = canon_tokens(t)
+        return any(len(tok & rt) >= min(2, len(rt)) for rt in rule_toks if rt)
 
     by_strength = lambda h: (-len(h["ses"]), -len(h["vx"]))
     promoted = {k for k, h in habits.items() if len(h["ses"]) >= a.min_sessions}
@@ -1255,7 +1432,7 @@ def main():
     one_offs = sorted((clusters[i] for i in touched
                        if len(clusters[i]["ses"]) < a.min_sessions and not clusters[i]["durable"]
                        and not chore(clusters[i])
-                       and not any(k in promoted for k, _ in signatures(clusters[i]["rep"]))),
+                       and touches_rule(clusters[i]["rep"])),
                       key=lambda c: (-c["rs"], len(c["rep"])))
 
     used, sections = 0, []
@@ -1265,9 +1442,10 @@ def main():
             ("Repeated follow-ups: you asked for this after the agent said done. "
              "Promote as 'do it before reporting done'", follow_list, hline),
             (f"Other repeats ({a.min_sessions}+ sessions, no constraint found): promote only if it says "
-             "HOW you want things done; most are task-specific", other[:10], line),
+             "HOW you want things done; most are task-specific", other[:6], line),
             ("Stated as a standing rule, 1 session so far: add as (provisional)", durable, line),
-            ("One-offs (1 session): do NOT add; only bump a matching existing rule", one_offs, line)):
+            ("One-offs (1 session) that mention an existing rule: only update that rule's `last` date",
+             one_offs[:8], line)):
         out = []
         for c in items:
             ln = fmt(c)
@@ -1297,7 +1475,7 @@ def main():
     save()
     print(f"digest: {a.out} ({used} chars; {len(habit_list)} habits, {len(follow_list)} follow-ups, "
           f"{len(chores)} chores skipped, {len(other)} other repeats, {len(durable)} provisional, "
-          f"{len(one_offs)} new one-offs; {len(run_sessions)} sessions in {files} files)")
+          f"{len(one_offs)} about existing rules; {len(run_sessions)} sessions in {files} files)")
 
 
 if __name__ == "__main__":
