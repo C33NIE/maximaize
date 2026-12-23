@@ -31,11 +31,15 @@ serious is left.
    checklist. When something is unclear it picks the most likely meaning
    and notes the assumption. It only stops before irreversible actions
    (deleting data, pushing, deploying, sending messages).
-5. **Reviews itself.** Up to 4 passes, each with a different lens
-   (correctness, your preferences, edge cases, polish), each looking only at
-   what changed. Stops when no blocker/major issues remain.
-6. **Low token use.** Profile is loaded once per task, history is never
-   re-read mid-task, reviews read diffs, and the final report is short.
+5. **Proves it's done.** Every item on the checklist names the check that will
+   prove it, and the report says what was run. Anything not met or not checked
+   is said plainly instead of passing as done.
+6. **Reviews itself.** 1 to 4 passes depending on the size of the task, each
+   with a different lens (correctness, your preferences, edge cases, polish).
+   Stops when no blocker/major issues remain.
+7. **Low token use.** Small tasks skip the planning, the profile is loaded once
+   per task, the refresh steps are only read when a refresh is due, and reviews
+   read diffs.
 
 ## Install
 
@@ -72,13 +76,19 @@ follows it, with or without this skill:
 
 ## Build your profile
 ```bash
-python3 scripts/mine_history.py                       # Claude Code + Codex + Gemini CLI history
+python3 scripts/mine_history.py --refresh             # digest, rule check, sync preview and a first profile
+python3 scripts/mine_history.py --refresh --write     # same, and applies the sync
+python3 scripts/mine_history.py                       # digest only
 python3 scripts/mine_history.py --path ~/Downloads/chatgpt-export/conversations.json
 python3 scripts/mine_history.py --project myapp       # only one project's sessions
 ```
-Python 3.8+, standard library only. Runs are incremental: only new or
-changed sessions are read. On Windows, run `python` or `py -3` instead of
-`python3`.
+`--refresh` is what the skill runs every week. With no profile yet, it writes a
+first draft from the habits that apply everywhere; it never overwrites one.
+
+Python 3.8+, standard library only. Each session file is parsed once and what
+matters is cached, so later runs only read what changed (2.2 GB of history:
+about 9 seconds the first time, under 2 after that). On Windows, run `python`
+or `py -3` instead of `python3`.
 
 Supported history: Claude Code (`~/.claude/projects`), Codex
 (`~/.codex/sessions`, `~/.codex/history.jsonl`), Gemini CLI (`~/.gemini/tmp`),
@@ -111,7 +121,8 @@ and wait for 10+ sessions on each side.
 ## Privacy
 Everything stays on your machine. The script makes no network calls, only
 reads what you typed (not tool output), and redacts API keys, tokens and email
-addresses from the digest. Your profile lives in `~/.maximaize/`. The only
+addresses. Your profile and a cache of your own messages live in
+`~/.maximaize/`; the cache drops a session once you delete its history. The only
 thing it writes anywhere else is the marked MaximAIze block, and only with
 `--sync --write`.
 
@@ -119,10 +130,13 @@ thing it writes anywhere else is the marked MaximAIze block, and only with
 | File | Purpose |
 |---|---|
 | `SKILL.md` | Claude Code skill (the workflow) |
-| `AGENTS.md` | Same workflow for other agents |
-| `scripts/mine_history.py` | History miner, `--sync` rules into instruction files, `--stats` / `--rules` checks |
+| `AGENTS.md` | Same workflow for other agents, built from `SKILL.md` |
+| `scripts/build_agents.py` | Rebuilds `AGENTS.md` after you edit `SKILL.md` |
+| `scripts/mine_history.py` | History miner, `--refresh` (everything in one run), `--sync` rules into instruction files, `--stats` / `--rules` checks |
+| `references/refresh.md` | Weekly refresh steps, read only when one is due |
 | `references/review-loop.md` | Review pass template, severities, stop rules |
 | `references/profile-template.md` | Profile shape |
+| `tests/` | `python3 -m unittest discover tests` |
 
 ## Status
 v0.1, early. Issues and PRs welcome, especially parsers for more AI tools.
